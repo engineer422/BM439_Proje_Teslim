@@ -48,17 +48,29 @@ def get_advice(class_name: str):
     )
 
 
-def render_advice_cards(class_names):
-    valid_classes = sorted({c for c in class_names if c and c != "Tespit Yok"})
-    if not valid_classes:
+def render_ordered_advice(records):
+    ordered_map = {}
+    for rec in records:
+        cls_name = rec.get("Sınıf")
+        if not cls_name or cls_name == "Tespit Yok":
+            continue
+        source_tag = rec.get("Kaynak", "")
+        if cls_name not in ordered_map:
+            ordered_map[cls_name] = []
+        if source_tag and source_tag not in ordered_map[cls_name]:
+            ordered_map[cls_name].append(source_tag)
+
+    if not ordered_map:
         return
-    st.subheader("🩺 Otomatik Zirai Müdahale Önerisi")
-    for cls_name in valid_classes:
+
+    st.subheader("🩺 Otomatik Zirai Müdahale Önerisi (Görsel Sırasına Göre)")
+    for cls_name, sources in ordered_map.items():
         title, advice = get_advice(cls_name)
+        where_txt = f" — 📍 **Tespit Edilen Yer:** {', '.join(sources)}" if sources else ""
         if is_healthy_label(cls_name):
-            st.success(f"**{title} (`{cls_name}`):** {advice}")
+            st.success(f"**{title} (`{cls_name}`)**{where_txt}\n\n{advice}")
         else:
-            st.warning(f"**{title} (`{cls_name}`):** {advice}")
+            st.warning(f"**{title} (`{cls_name}`)**{where_txt}\n\n{advice}")
 
 
 def ensure_weights() -> None:
@@ -172,37 +184,49 @@ with tab_detect:
                 for model_label, w_file in models_to_run:
                     st.subheader(f"📌 {model_label} Toplu Sonuçları ({len(files)} Görüntü)")
                     cols = st.columns(min(len(files), 3))
-                    for idx, f in enumerate(files):
+                    for idx, f in enumerate(files, start=1):
                         raw_rgb = np.array(Image.open(f).convert("RGB"))
                         raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
                         proc_bgr, _ = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr, 0.0)
                         out_img, ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
 
                         severity = classify_severity(rows)
-                        cols[idx % 3].image(
+                        tag = f"Görsel #{idx} ({f.name})"
+                        cols[(idx - 1) % 3].image(
                             out_img,
-                            caption=f"{f.name} | {len(rows)} nesne | {ms:.0f} ms\n{severity}",
+                            caption=f"#{idx} | {f.name} | {len(rows)} nesne | {ms:.0f} ms\n{severity}",
                             use_container_width=True,
                         )
 
                         _, png_buf = cv2.imencode(".png", cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR))
-                        zf.writestr(f"{model_label}_{Path(f.name).stem}_tespit.png", png_buf.tobytes())
+                        zf.writestr(f"{model_label}_Gorsel_{idx}_{Path(f.name).stem}_tespit.png", png_buf.tobytes())
 
                         image_summary.append({
+                            "Sıra": f"#{idx}",
                             "Model": model_label,
                             "Dosya": f.name,
                             "Nesne Sayısı": len(rows),
+                            "Tespit Edilenler": ", ".join([r["Sınıf"] for r in rows]) if rows else "Tespit Yok",
                             "Durum Özeti": severity,
                             "Süre (ms)": round(ms, 1),
                         })
 
                         if rows:
                             for r in rows:
-                                batch_records.append({"Model": model_label, "Dosya": f.name, "Süre (ms)": round(ms, 1), **r})
+                                batch_records.append({
+                                    "Sıra": f"#{idx}",
+                                    "Model": model_label,
+                                    "Dosya": f.name,
+                                    "Kaynak": f"{tag} [{model_label}]",
+                                    "Süre (ms)": round(ms, 1),
+                                    **r,
+                                })
                         else:
                             batch_records.append({
+                                "Sıra": f"#{idx}",
                                 "Model": model_label,
                                 "Dosya": f.name,
+                                "Kaynak": f"{tag} [{model_label}]",
                                 "Süre (ms)": round(ms, 1),
                                 "ID": "-",
                                 "Sınıf": "Tespit Yok",
@@ -233,22 +257,21 @@ with tab_detect:
 
             if total_objs > 0:
                 st.subheader("📈 Sınıf Bazlı Nesne Dağılımı")
-                class_counts = df_valid["Sınıf"].value_counts()
-                st.bar_chart(class_counts)
+                st.bar_chart(df_valid["Sınıf"].value_counts())
 
-            st.subheader("🖼️ Görüntü Bazlı Özet Tablosu")
+            st.subheader("🖼️ Görüntü Bazlı Özet Tablosu (#1'den Başlayarak Sıralı)")
             st.dataframe(pd.DataFrame(image_summary), use_container_width=True)
 
             st.subheader("📋 Detaylı Nesne & Koordinat Tablosu")
-            st.dataframe(df_batch, use_container_width=True)
+            st.dataframe(df_batch.drop(columns=["Kaynak"]), use_container_width=True)
 
-            render_advice_cards(df_valid["Sınıf"].tolist())
+            render_ordered_advice(batch_records)
 
             d1, d2 = st.columns(2)
             with d1:
                 st.download_button(
                     "📥 Detaylı Sonuç Tablosunu İndir (CSV)",
-                    df_batch.to_csv(index=False).encode("utf-8-sig"),
+                    df_batch.drop(columns=["Kaynak"]).to_csv(index=False).encode("utf-8-sig"),
                     "bm439_toplu_tespit_raporu.csv",
                     "text/csv",
                     use_container_width=True,
@@ -298,38 +321,12 @@ with tab_detect:
                     st.subheader(f"YOLOv8n Tespitleri ({len(yo_rows)} nesne)")
                     st.dataframe(pd.DataFrame(yo_rows) if yo_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
 
-                render_advice_cards([r["Sınıf"] for r in (rt_rows + yo_rows)])
+                combined = [{"Sınıf": r["Sınıf"], "Kaynak": "RT-DETR-L"} for r in rt_rows] + [
+                    {"Sınıf": r["Sınıf"], "Kaynak": "YOLOv8n"} for r in yo_rows
+                ]
+                render_ordered_advice(combined)
             else:
                 w_file = rtdetr_path if "RT-DETR-L" in run_mode else yolo_path
                 out_img, infer_ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
 
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Çıkarım Süresi", f"{infer_ms:.1f} ms")
-                m2.metric("Tespit Edilen Nesne", f"{len(rows)} adet")
-                m3.metric("Durum Değerlendirmesi", classify_severity(rows).split("(")[0].strip())
-                m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
-
-                c1, c2, c3 = st.columns(3)
-                c1.image(raw_rgb, caption="1. Ham Görüntü", use_container_width=True)
-                c2.image(proc_rgb, caption="2. CLAHE Ön İşleme" if use_clahe else "2. Ön İşlemesiz", use_container_width=True)
-                c3.image(out_img, caption=f"3. Tespit ({infer_ms:.1f} ms)", use_container_width=True)
-
-                if rows:
-                    st.dataframe(pd.DataFrame(rows), use_container_width=True)
-                    render_advice_cards([r["Sınıf"] for r in rows])
-                    _, buf = cv2.imencode(".png", cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR))
-                    st.download_button("📥 Tespit Görselini İndir (PNG)", buf.tobytes(), "tespit_sonucu.png", "image/png")
-                else:
-                    st.info("Bu güven eşiğinde nesne tespit edilmedi.")
-
-with tab_about:
-    st.subheader("Proje Özeti ve Mimari Karşılaştırma")
-    st.markdown("""
-    - **Ön İşleme Hattı:** RGB görüntüler HSV renk uzayına dönüştürülerek yalnızca parlaklık (**V**) kanalına CLAHE (`tileGridSize=(8,8)`) uygulanmış, böylece yaprak pigment rengi (Hue) korunurken gölge altındaki lezyon kontrastı artırılmıştır.
-    - **RT-DETR-L:** Hibrit CNN + Vision Transformer mimarisi ile küçük ve dağınık yaprak lezyonlarında yüksek doğruluk sunar.
-    - **YOLOv8n:** Hafif tek aşamalı CNN mimarisi ile düşük gecikmeli mobil ve İHA (drone) saha taramaları için optimize edilmiştir.
-    """)
-    st.table(pd.DataFrame([
-        {"Model": "YOLOv8n (CLAHE)", "Mimari": "Tek Aşamalı CNN", "Kullanım Senaryosu": "Gerçek Zamanlı İHA / Mobil Tarama"},
-        {"Model": "RT-DETR-L (CLAHE)", "Mimari": "Hibrit Transformer", "Kullanım Senaryosu": "Yüksek Hassasiyetli Sera / Uzman Analizi"},
-    ]))
+                m1, m2, m3, m4 = st
