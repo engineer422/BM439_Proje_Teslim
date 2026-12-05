@@ -1,5 +1,7 @@
+import io
 from pathlib import Path
 import time
+import zipfile
 import cv2
 import gdown
 import numpy as np
@@ -28,10 +30,15 @@ DISEASE_ADVICE = {
 }
 
 
+def is_healthy_label(class_name: str) -> bool:
+    key = class_name.lower().strip()
+    return ("healthy" in key) or (key == "leaf") or key.endswith(" leaf")
+
+
 def get_advice(class_name: str):
-    key = class_name.lower()
-    if "healthy" in key or "leaf" == key.strip():
+    if is_healthy_label(class_name):
         return DISEASE_ADVICE["healthy"]
+    key = class_name.lower()
     for pattern, info in DISEASE_ADVICE.items():
         if pattern in key:
             return info
@@ -39,6 +46,19 @@ def get_advice(class_name: str):
         f"Tespit Edilen Durum: {class_name}",
         "Lezyon yoğunluğu izlenmeli; yayılım gözlenirse ilgili bitki türüne uygun lokal kültürel ve kimyasal mücadele uygulanmalıdır.",
     )
+
+
+def render_advice_cards(class_names):
+    valid_classes = sorted({c for c in class_names if c and c != "Tespit Yok"})
+    if not valid_classes:
+        return
+    st.subheader("🩺 Otomatik Zirai Müdahale Önerisi")
+    for cls_name in valid_classes:
+        title, advice = get_advice(cls_name)
+        if is_healthy_label(cls_name):
+            st.success(f"**{title} (`{cls_name}`):** {advice}")
+        else:
+            st.warning(f"**{title} (`{cls_name}`):** {advice}")
 
 
 def ensure_weights() -> None:
@@ -70,20 +90,42 @@ def load_detector(weight_path: str):
 
 def run_inference(weight_path: str, img_bgr: np.ndarray, conf: float):
     detector = load_detector(weight_path)
+    img_h, img_w = img_bgr.shape[:2]
+    total_area = max(float(img_h * img_w), 1.0)
+
     t0 = time.perf_counter()
     results = detector.predict(source=img_bgr, imgsz=640, conf=conf, verbose=False)
     infer_ms = (time.perf_counter() - t0) * 1000.0
     plotted_rgb = cv2.cvtColor(results[0].plot(), cv2.COLOR_BGR2RGB)
+
     rows = []
     if results[0].boxes is not None:
         for b in results[0].boxes:
             cls_id = int(b.cls.item())
+            cls_name = detector.names.get(cls_id, str(cls_id))
+            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+            box_area_pct = ((max(0.0, x2 - x1) * max(0.0, y2 - y1)) / total_area) * 100.0
             rows.append({
                 "ID": cls_id,
-                "Sınıf": detector.names.get(cls_id, str(cls_id)),
+                "Sınıf": cls_name,
+                "Durum": "Sağlıklı" if is_healthy_label(cls_name) else "Hastalıklı / Zararlı",
                 "Güven": round(float(b.conf.item()), 4),
+                "Alan (%)": round(box_area_pct, 2),
+                "Kutu [x1,y1,x2,y2]": f"[{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]",
             })
     return plotted_rgb, infer_ms, rows
+
+
+def classify_severity(rows):
+    if not rows:
+        return "⚪ Tespit Yok"
+    diseased = [r for r in rows if r["Durum"] != "Sağlıklı"]
+    if not diseased:
+        return "🟢 Sağlıklı"
+    total_area = sum(r["Alan (%)"] for r in diseased)
+    if len(diseased) >= 3 or total_area >= 25.0:
+        return f"🔴 Yüksek Şiddet ({len(diseased)} lezyon, %{total_area:.1f} alan)"
+    return f"🟡 Orta/Düşük Şiddet ({len(diseased)} lezyon, %{total_area:.1f} alan)"
 
 
 st.title("🌿 Bitki Hastalıkları ve Zararlıları Karar Destek Sistemi")
@@ -116,29 +158,110 @@ with tab_detect:
             accept_multiple_files=True,
         )
         if files:
-            w_file = yolo_path if "YOLOv8n" in run_mode else rtdetr_path
+            models_to_run = (
+                [("RT-DETR-L", rtdetr_path), ("YOLOv8n", yolo_path)]
+                if run_mode == "⚔️ İki Modeli Yan Yana Kıyasla"
+                else [("YOLOv8n", yolo_path) if "YOLOv8n" in run_mode else ("RT-DETR-L", rtdetr_path)]
+            )
+
             batch_records = []
-            cols = st.columns(min(len(files), 3))
-            for idx, f in enumerate(files):
-                raw_rgb = np.array(Image.open(f).convert("RGB"))
-                raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
-                proc_bgr, _ = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr, 0.0)
-                out_img, ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
-                cols[idx % 3].image(out_img, caption=f"{f.name} ({ms:.0f} ms)", use_container_width=True)
-                if rows:
-                    for r in rows:
-                        batch_records.append({"Dosya": f.name, "Süre (ms)": round(ms, 1), **r})
-                else:
-                    batch_records.append({"Dosya": f.name, "Süre (ms)": round(ms, 1), "ID": "-", "Sınıf": "Tespit Yok", "Güven": 0.0})
+            image_summary = []
+            zip_buffer = io.BytesIO()
+
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                for model_label, w_file in models_to_run:
+                    st.subheader(f"📌 {model_label} Toplu Sonuçları ({len(files)} Görüntü)")
+                    cols = st.columns(min(len(files), 3))
+                    for idx, f in enumerate(files):
+                        raw_rgb = np.array(Image.open(f).convert("RGB"))
+                        raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
+                        proc_bgr, _ = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr, 0.0)
+                        out_img, ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
+
+                        severity = classify_severity(rows)
+                        cols[idx % 3].image(
+                            out_img,
+                            caption=f"{f.name} | {len(rows)} nesne | {ms:.0f} ms\n{severity}",
+                            use_container_width=True,
+                        )
+
+                        _, png_buf = cv2.imencode(".png", cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR))
+                        zf.writestr(f"{model_label}_{Path(f.name).stem}_tespit.png", png_buf.tobytes())
+
+                        image_summary.append({
+                            "Model": model_label,
+                            "Dosya": f.name,
+                            "Nesne Sayısı": len(rows),
+                            "Durum Özeti": severity,
+                            "Süre (ms)": round(ms, 1),
+                        })
+
+                        if rows:
+                            for r in rows:
+                                batch_records.append({"Model": model_label, "Dosya": f.name, "Süre (ms)": round(ms, 1), **r})
+                        else:
+                            batch_records.append({
+                                "Model": model_label,
+                                "Dosya": f.name,
+                                "Süre (ms)": round(ms, 1),
+                                "ID": "-",
+                                "Sınıf": "Tespit Yok",
+                                "Durum": "Belirsiz",
+                                "Güven": 0.0,
+                                "Alan (%)": 0.0,
+                                "Kutu [x1,y1,x2,y2]": "-",
+                            })
 
             df_batch = pd.DataFrame(batch_records)
+            df_valid = df_batch[df_batch["Sınıf"] != "Tespit Yok"]
+
+            total_objs = len(df_valid)
+            diseased_objs = int((df_valid["Durum"] != "Sağlıklı").sum()) if total_objs else 0
+            healthy_objs = int((df_valid["Durum"] == "Sağlıklı").sum()) if total_objs else 0
+            avg_conf = float(df_valid["Güven"].mean()) if total_objs else 0.0
+            avg_ms = float(pd.DataFrame(image_summary)["Süre (ms)"].mean())
+            top_class = df_valid["Sınıf"].mode().iloc[0] if total_objs else "Yok"
+
+            st.divider()
+            st.subheader("📊 Toplu Analiz Özet İstatistikleri")
+            k1, k2, k3, k4, k5 = st.columns(5)
+            k1.metric("Toplam Görüntü", f"{len(files)} adet")
+            k2.metric("Toplam Tespit Edilen Nesne", f"{total_objs} nesne", f"{diseased_objs} hastalıklı / {healthy_objs} sağlıklı")
+            k3.metric("En Baskın Sınıf", top_class)
+            k4.metric("Ortalama Güven Skoru", f"{avg_conf:.2%}")
+            k5.metric("Ort. Çıkarım Süresi", f"{avg_ms:.1f} ms")
+
+            if total_objs > 0:
+                st.subheader("📈 Sınıf Bazlı Nesne Dağılımı")
+                class_counts = df_valid["Sınıf"].value_counts()
+                st.bar_chart(class_counts)
+
+            st.subheader("🖼️ Görüntü Bazlı Özet Tablosu")
+            st.dataframe(pd.DataFrame(image_summary), use_container_width=True)
+
+            st.subheader("📋 Detaylı Nesne & Koordinat Tablosu")
             st.dataframe(df_batch, use_container_width=True)
-            st.download_button(
-                "📥 Toplu Analiz Raporunu İndir (CSV)",
-                df_batch.to_csv(index=False).encode("utf-8-sig"),
-                "bm439_toplu_tespit_raporu.csv",
-                "text/csv",
-            )
+
+            render_advice_cards(df_valid["Sınıf"].tolist())
+
+            d1, d2 = st.columns(2)
+            with d1:
+                st.download_button(
+                    "📥 Detaylı Sonuç Tablosunu İndir (CSV)",
+                    df_batch.to_csv(index=False).encode("utf-8-sig"),
+                    "bm439_toplu_tespit_raporu.csv",
+                    "text/csv",
+                    use_container_width=True,
+                )
+            with d2:
+                st.download_button(
+                    "📦 Tüm İşlenmiş Görselleri İndir (ZIP)",
+                    zip_buffer.getvalue(),
+                    "bm439_toplu_tespit_gorselleri.zip",
+                    "application/zip",
+                    use_container_width=True,
+                )
+
     else:
         image_source = (
             st.file_uploader("Yaprak görüntüsü seçin (JPG / PNG)", type=["jpg", "jpeg", "png"])
@@ -157,41 +280,34 @@ with tab_detect:
                 yo_img, yo_ms, yo_rows = run_inference(yolo_path, proc_bgr, conf_thresh)
 
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("RT-DETR-L Süre", f"{rt_ms:.1f} ms", f"{len(rt_rows)} tespit")
-                m2.metric("YOLOv8n Süre", f"{yo_ms:.1f} ms", f"{len(yo_rows)} tespit")
+                m1.metric("RT-DETR-L Süre", f"{rt_ms:.1f} ms", f"{len(rt_rows)} nesne")
+                m2.metric("YOLOv8n Süre", f"{yo_ms:.1f} ms", f"{len(yo_rows)} nesne")
                 m3.metric("Hız Oranı", f"{rt_ms / max(yo_ms, 0.1):.1f}x", "YOLOv8n avantajı")
                 m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
 
                 c1, c2, c3 = st.columns(3)
                 c1.image(proc_rgb, caption="Girdi (CLAHE Aktif)" if use_clahe else "Ham Girdi", use_container_width=True)
-                c2.image(rt_img, caption=f"RT-DETR-L ({rt_ms:.1f} ms)", use_container_width=True)
-                c3.image(yo_img, caption=f"YOLOv8n ({yo_ms:.1f} ms)", use_container_width=True)
+                c2.image(rt_img, caption=f"RT-DETR-L ({rt_ms:.1f} ms) | {classify_severity(rt_rows)}", use_container_width=True)
+                c3.image(yo_img, caption=f"YOLOv8n ({yo_ms:.1f} ms) | {classify_severity(yo_rows)}", use_container_width=True)
 
                 t1, t2 = st.columns(2)
                 with t1:
-                    st.subheader("RT-DETR-L Tespitleri")
+                    st.subheader(f"RT-DETR-L Tespitleri ({len(rt_rows)} nesne)")
                     st.dataframe(pd.DataFrame(rt_rows) if rt_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
                 with t2:
-                    st.subheader("YOLOv8n Tespitleri")
+                    st.subheader(f"YOLOv8n Tespitleri ({len(yo_rows)} nesne)")
                     st.dataframe(pd.DataFrame(yo_rows) if yo_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
 
-                all_classes = sorted({r["Sınıf"] for r in (rt_rows + yo_rows)})
-                if all_classes:
-                    st.subheader("🩺 Otomatik Zirai Müdahale Önerisi")
-                    for cls_name in all_classes:
-                        title, advice = get_advice(cls_name)
-                        if "healthy" in cls_name.lower():
-                            st.success(f"**{title}:** {advice}")
-                        else:
-                            st.warning(f"**{title} (`{cls_name}`):** {advice}")
+                render_advice_cards([r["Sınıf"] for r in (rt_rows + yo_rows)])
             else:
                 w_file = rtdetr_path if "RT-DETR-L" in run_mode else yolo_path
                 out_img, infer_ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
 
-                m1, m2, m3 = st.columns(3)
+                m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Çıkarım Süresi", f"{infer_ms:.1f} ms")
-                m2.metric("Tespit Sayısı", f"{len(rows)} nesne")
-                m3.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
+                m2.metric("Tespit Edilen Nesne", f"{len(rows)} adet")
+                m3.metric("Durum Değerlendirmesi", classify_severity(rows).split("(")[0].strip())
+                m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
 
                 c1, c2, c3 = st.columns(3)
                 c1.image(raw_rgb, caption="1. Ham Görüntü", use_container_width=True)
@@ -200,13 +316,7 @@ with tab_detect:
 
                 if rows:
                     st.dataframe(pd.DataFrame(rows), use_container_width=True)
-                    for cls_name in sorted({r["Sınıf"] for r in rows}):
-                        title, advice = get_advice(cls_name)
-                        if "healthy" in cls_name.lower():
-                            st.success(f"**{title}:** {advice}")
-                        else:
-                            st.warning(f"**{title} (`{cls_name}`):** {advice}")
-
+                    render_advice_cards([r["Sınıf"] for r in rows])
                     _, buf = cv2.imencode(".png", cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR))
                     st.download_button("📥 Tespit Görselini İndir (PNG)", buf.tobytes(), "tespit_sonucu.png", "image/png")
                 else:
