@@ -100,44 +100,54 @@ def load_detector(weight_path: str):
     return RTDETR(weight_path) if "rtdetr" in weight_path.lower() else YOLO(weight_path)
 
 
-def run_inference(weight_path: str, img_bgr: np.ndarray, conf: float):
+def run_inference(weight_path: str, img_bgr: np.ndarray, conf: float, iou: float):
     detector = load_detector(weight_path)
     img_h, img_w = img_bgr.shape[:2]
     total_area = max(float(img_h * img_w), 1.0)
 
     t0 = time.perf_counter()
-    results = detector.predict(source=img_bgr, imgsz=640, conf=conf, verbose=False)
+    results = detector.predict(source=img_bgr, imgsz=640, conf=conf, iou=iou, verbose=False)
     infer_ms = (time.perf_counter() - t0) * 1000.0
     plotted_rgb = cv2.cvtColor(results[0].plot(), cv2.COLOR_BGR2RGB)
 
     rows = []
+    diseased_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+
     if results[0].boxes is not None:
         for b in results[0].boxes:
             cls_id = int(b.cls.item())
             cls_name = detector.names.get(cls_id, str(cls_id))
             x1, y1, x2, y2 = [float(v) for v in b.xyxy[0].tolist()]
+            ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+            ix2, iy2 = min(img_w, int(round(x2))), min(img_h, int(round(y2)))
+
+            healthy = is_healthy_label(cls_name)
+            if not healthy and ix2 > ix1 and iy2 > iy1:
+                diseased_mask[iy1:iy2, ix1:ix2] = 1
+
             box_area_pct = ((max(0.0, x2 - x1) * max(0.0, y2 - y1)) / total_area) * 100.0
             rows.append({
                 "ID": cls_id,
                 "Sınıf": cls_name,
-                "Durum": "Sağlıklı" if is_healthy_label(cls_name) else "Hastalıklı / Zararlı",
+                "Durum": "Sağlıklı" if healthy else "Hastalıklı / Zararlı",
                 "Güven": round(float(b.conf.item()), 4),
-                "Alan (%)": round(box_area_pct, 2),
-                "Kutu [x1,y1,x2,y2]": f"[{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]",
+                "Alan (%)": round(min(box_area_pct, 100.0), 2),
+                "Kutu [x1,y1,x2,y2]": f"[{ix1}, {iy1}, {ix2}, {iy2}]",
             })
-    return plotted_rgb, infer_ms, rows
+
+    union_diseased_pct = round((float(np.count_nonzero(diseased_mask)) / total_area) * 100.0, 1)
+    return plotted_rgb, infer_ms, rows, union_diseased_pct
 
 
-def classify_severity(rows):
+def classify_severity(rows, union_diseased_pct: float):
     if not rows:
         return "⚪ Tespit Yok"
     diseased = [r for r in rows if r["Durum"] != "Sağlıklı"]
     if not diseased:
         return "🟢 Sağlıklı"
-    total_area = sum(r["Alan (%)"] for r in diseased)
-    if len(diseased) >= 3 or total_area >= 25.0:
-        return f"🔴 Yüksek Şiddet ({len(diseased)} lezyon, %{total_area:.1f} alan)"
-    return f"🟡 Orta/Düşük Şiddet ({len(diseased)} lezyon, %{total_area:.1f} alan)"
+    if len(diseased) >= 3 or union_diseased_pct >= 25.0:
+        return f"🔴 Yüksek Şiddet ({len(diseased)} lezyon, %{union_diseased_pct:.1f} alan)"
+    return f"🟡 Orta/Düşük Şiddet ({len(diseased)} lezyon, %{union_diseased_pct:.1f} alan)"
 
 
 st.title("🌿 Bitki Hastalıkları ve Zararlıları Karar Destek Sistemi")
@@ -156,6 +166,7 @@ with st.sidebar:
     use_clahe = st.checkbox("HSV V-Kanalı CLAHE Uygula", value=True)
     clip_limit = st.slider("CLAHE Clip Limit", 1.0, 4.0, 2.0, 0.5, disabled=not use_clahe)
     conf_thresh = st.slider("Güven Eşiği (Confidence)", 0.10, 0.90, 0.25, 0.05)
+    iou_thresh = st.slider("Kutu Çakışma Eşiği (IoU)", 0.20, 0.90, 0.45, 0.05)
 
 tab_detect, tab_about = st.tabs(["🔍 Canlı Tespit & Zirai Öneri", "📊 Mimari & Deney Özeti"])
 
@@ -188,9 +199,9 @@ with tab_detect:
                         raw_rgb = np.array(Image.open(f).convert("RGB"))
                         raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
                         proc_bgr, _ = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr, 0.0)
-                        out_img, ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
+                        out_img, ms, rows, union_pct = run_inference(w_file, proc_bgr, conf_thresh, iou_thresh)
 
-                        severity = classify_severity(rows)
+                        severity = classify_severity(rows, union_pct)
                         tag = f"Görsel #{idx} ({f.name})"
                         cols[(idx - 1) % 3].image(
                             out_img,
@@ -289,44 +300,4 @@ with tab_detect:
         image_source = (
             st.file_uploader("Yaprak görüntüsü seçin (JPG / PNG)", type=["jpg", "jpeg", "png"])
             if input_mode == "📁 Tekli Dosya Yükle"
-            else st.camera_input("Kamerayla yaprak görüntüsü çekin")
-        )
-
-        if image_source is not None:
-            raw_rgb = np.array(Image.open(image_source).convert("RGB"))
-            raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
-            proc_bgr, contrast_gain = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr.copy(), 0.0)
-            proc_rgb = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2RGB)
-
-            if run_mode == "⚔️ İki Modeli Yan Yana Kıyasla":
-                rt_img, rt_ms, rt_rows = run_inference(rtdetr_path, proc_bgr, conf_thresh)
-                yo_img, yo_ms, yo_rows = run_inference(yolo_path, proc_bgr, conf_thresh)
-
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("RT-DETR-L Süre", f"{rt_ms:.1f} ms", f"{len(rt_rows)} nesne")
-                m2.metric("YOLOv8n Süre", f"{yo_ms:.1f} ms", f"{len(yo_rows)} nesne")
-                m3.metric("Hız Oranı", f"{rt_ms / max(yo_ms, 0.1):.1f}x", "YOLOv8n avantajı")
-                m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
-
-                c1, c2, c3 = st.columns(3)
-                c1.image(proc_rgb, caption="Girdi (CLAHE Aktif)" if use_clahe else "Ham Girdi", use_container_width=True)
-                c2.image(rt_img, caption=f"RT-DETR-L ({rt_ms:.1f} ms) | {classify_severity(rt_rows)}", use_container_width=True)
-                c3.image(yo_img, caption=f"YOLOv8n ({yo_ms:.1f} ms) | {classify_severity(yo_rows)}", use_container_width=True)
-
-                t1, t2 = st.columns(2)
-                with t1:
-                    st.subheader(f"RT-DETR-L Tespitleri ({len(rt_rows)} nesne)")
-                    st.dataframe(pd.DataFrame(rt_rows) if rt_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
-                with t2:
-                    st.subheader(f"YOLOv8n Tespitleri ({len(yo_rows)} nesne)")
-                    st.dataframe(pd.DataFrame(yo_rows) if yo_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
-
-                combined = [{"Sınıf": r["Sınıf"], "Kaynak": "RT-DETR-L"} for r in rt_rows] + [
-                    {"Sınıf": r["Sınıf"], "Kaynak": "YOLOv8n"} for r in yo_rows
-                ]
-                render_ordered_advice(combined)
-            else:
-                w_file = rtdetr_path if "RT-DETR-L" in run_mode else yolo_path
-                out_img, infer_ms, rows = run_inference(w_file, proc_bgr, conf_thresh)
-
-                m1, m2, m3, m4 = st
+            else st.camera_input("Kamerayla yaprak görünt
