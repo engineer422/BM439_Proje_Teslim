@@ -300,4 +300,73 @@ with tab_detect:
         image_source = (
             st.file_uploader("Yaprak görüntüsü seçin (JPG / PNG)", type=["jpg", "jpeg", "png"])
             if input_mode == "📁 Tekli Dosya Yükle"
-            else st.camera_input("Kamerayla yaprak görünt
+            else st.camera_input("Kamerayla yaprak görüntüsü çekin")
+        )
+
+        if image_source is not None:
+            raw_rgb = np.array(Image.open(image_source).convert("RGB"))
+            raw_bgr = cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR)
+            proc_bgr, contrast_gain = apply_hsv_v_clahe(raw_bgr, clip_limit) if use_clahe else (raw_bgr.copy(), 0.0)
+            proc_rgb = cv2.cvtColor(proc_bgr, cv2.COLOR_BGR2RGB)
+
+            if run_mode == "⚔️ İki Modeli Yan Yana Kıyasla":
+                rt_img, rt_ms, rt_rows, rt_union = run_inference(rtdetr_path, proc_bgr, conf_thresh, iou_thresh)
+                yo_img, yo_ms, yo_rows, yo_union = run_inference(yolo_path, proc_bgr, conf_thresh, iou_thresh)
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("RT-DETR-L Süre", f"{rt_ms:.1f} ms", f"{len(rt_rows)} nesne")
+                m2.metric("YOLOv8n Süre", f"{yo_ms:.1f} ms", f"{len(yo_rows)} nesne")
+                m3.metric("Hız Oranı", f"{rt_ms / max(yo_ms, 0.1):.1f}x", "YOLOv8n avantajı")
+                m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
+
+                c1, c2, c3 = st.columns(3)
+                c1.image(proc_rgb, caption="Girdi (CLAHE Aktif)" if use_clahe else "Ham Girdi", use_container_width=True)
+                c2.image(rt_img, caption=f"RT-DETR-L ({rt_ms:.1f} ms) | {classify_severity(rt_rows, rt_union)}", use_container_width=True)
+                c3.image(yo_img, caption=f"YOLOv8n ({yo_ms:.1f} ms) | {classify_severity(yo_rows, yo_union)}", use_container_width=True)
+
+                t1, t2 = st.columns(2)
+                with t1:
+                    st.subheader(f"RT-DETR-L Tespitleri ({len(rt_rows)} nesne)")
+                    st.dataframe(pd.DataFrame(rt_rows) if rt_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
+                with t2:
+                    st.subheader(f"YOLOv8n Tespitleri ({len(yo_rows)} nesne)")
+                    st.dataframe(pd.DataFrame(yo_rows) if yo_rows else pd.DataFrame(columns=["ID", "Sınıf", "Güven"]), use_container_width=True)
+
+                combined = [{"Sınıf": r["Sınıf"], "Kaynak": "RT-DETR-L"} for r in rt_rows] + [
+                    {"Sınıf": r["Sınıf"], "Kaynak": "YOLOv8n"} for r in yo_rows
+                ]
+                render_ordered_advice(combined)
+            else:
+                w_file = rtdetr_path if "RT-DETR-L" in run_mode else yolo_path
+                out_img, infer_ms, rows, union_pct = run_inference(w_file, proc_bgr, conf_thresh, iou_thresh)
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Çıkarım Süresi", f"{infer_ms:.1f} ms")
+                m2.metric("Tespit Edilen Nesne", f"{len(rows)} adet")
+                m3.metric("Durum Değerlendirmesi", classify_severity(rows, union_pct).split("(")[0].strip())
+                m4.metric("CLAHE Kontrast Değişimi", f"{contrast_gain:+.1f}%", "Aktif" if use_clahe else "Kapalı")
+
+                c1, c2, c3 = st.columns(3)
+                c1.image(raw_rgb, caption="1. Ham Görüntü", use_container_width=True)
+                c2.image(proc_rgb, caption="2. CLAHE Ön İşleme" if use_clahe else "2. Ön İşlemesiz", use_container_width=True)
+                c3.image(out_img, caption=f"3. Tespit ({infer_ms:.1f} ms)", use_container_width=True)
+
+                if rows:
+                    st.dataframe(pd.DataFrame(rows), use_container_width=True)
+                    render_ordered_advice([{"Sınıf": r["Sınıf"], "Kaynak": ""} for r in rows])
+                    _, buf = cv2.imencode(".png", cv2.cvtColor(out_img, cv2.COLOR_RGB2BGR))
+                    st.download_button("📥 Tespit Görselini İndir (PNG)", buf.tobytes(), "tespit_sonucu.png", "image/png")
+                else:
+                    st.info("Bu güven eşiğinde nesne tespit edilmedi.")
+
+with tab_about:
+    st.subheader("Proje Özeti ve Mimari Karşılaştırma")
+    st.markdown("""
+    - **Ön İşleme Hattı:** RGB görüntüler HSV renk uzayına dönüştürülerek yalnızca parlaklık (**V**) kanalına CLAHE (`tileGridSize=(8,8)`) uygulanmış, böylece yaprak pigment rengi (Hue) korunurken gölge altındaki lezyon kontrastı artırılmıştır.
+    - **RT-DETR-L:** Hibrit CNN + Vision Transformer mimarisi ile küçük ve dağınık yaprak lezyonlarında yüksek doğruluk sunar.
+    - **YOLOv8n:** Hafif tek aşamalı CNN mimarisi ile düşük gecikmeli mobil ve İHA (drone) saha taramaları için optimize edilmiştir.
+    """)
+    st.table(pd.DataFrame([
+        {"Model": "YOLOv8n (CLAHE)", "Mimari": "Tek Aşamalı CNN", "Kullanım Senaryosu": "Gerçek Zamanlı İHA / Mobil Tarama"},
+        {"Model": "RT-DETR-L (CLAHE)", "Mimari": "Hibrit Transformer", "Kullanım Senaryosu": "Yüksek Hassasiyetli Sera / Uzman Analizi"},
+    ]))
