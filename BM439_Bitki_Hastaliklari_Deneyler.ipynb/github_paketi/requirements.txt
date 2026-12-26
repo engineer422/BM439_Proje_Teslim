@@ -1,8 +1,0 @@
-ultralytics
-torch
-opencv-python-headless
-pyyaml
-pandas
-numpy
-matplotlib
-Pillow
